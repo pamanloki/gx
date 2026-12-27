@@ -1,6 +1,6 @@
 [package]
 name = "gx"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 license = "MIT"
 description = "Small, friendly git TUI with account switching"
