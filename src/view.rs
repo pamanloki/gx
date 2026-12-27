@@ -207,7 +207,12 @@ fn popup(app: &App, f: &mut Frame) {
         Mode::Commit(text) => {
             let staged = app.files.iter().any(|x| !x.untracked() && x.index != ' ');
             let title = if staged { "commit staged files" } else { "commit all files" };
-            (title, input(text, f.area().width))
+            let mut lines = input(text, f.area().width);
+            if text.is_empty() {
+                lines[0].spans.push(app.suggestion.clone().dim());
+            }
+            lines.push(Line::from("enter commit · tab edit suggestion · esc cancel".dim()));
+            (title, lines)
         }
         Mode::Remote(text) => ("repository name", input(text, f.area().width)),
         Mode::Tag(text) => ("release version · enter tags and pushes", input(text, f.area().width)),

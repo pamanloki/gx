@@ -4,6 +4,7 @@ mod git;
 mod hint;
 mod job;
 mod release;
+mod suggest;
 mod view;
 
 use std::io::{self, Write};

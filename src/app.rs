@@ -10,6 +10,7 @@ use crate::accounts::{self, Account};
 use crate::git::{File, Repo};
 use crate::job::Job;
 use crate::release;
+use crate::suggest;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Tab {
@@ -60,6 +61,8 @@ pub struct App {
     pub job: Option<Job>,
     /// output of the latest push, pull or fetch
     pub log_text: String,
+    /// offered in the commit box
+    pub suggestion: String,
     pub accounts: Vec<Account>,
     pub selected: usize,
     pub preview: String,
@@ -85,6 +88,7 @@ impl App {
             stashes: 0,
             job: None,
             log_text: String::new(),
+            suggestion: String::new(),
             accounts: accounts::load(),
             selected: 0,
             preview: String::new(),
@@ -342,8 +346,20 @@ impl App {
                     text.pop();
                 }
                 KeyCode::Char(c) if !ctrl => text.push(c),
+                // take the suggestion to change it
+                KeyCode::Tab => {
+                    if matches!(self.mode, Mode::Commit(_))
+                        && let Mode::Commit(text) = &mut self.mode
+                        && text.is_empty()
+                    {
+                        text.clone_from(&self.suggestion);
+                    }
+                }
                 KeyCode::Enter => {
-                    let text = text.trim().to_string();
+                    let mut text = text.trim().to_string();
+                    if text.is_empty() && matches!(self.mode, Mode::Commit(_)) {
+                        text.clone_from(&self.suggestion);
+                    }
                     if !text.is_empty() {
                         self.submit(&text);
                     }
@@ -459,6 +475,7 @@ impl App {
                 } else if self.files.iter().any(File::conflicted) {
                     self.message = ("resolve the conflicts first".into(), true);
                 } else {
+                    self.suggestion = suggest::message(&self.repo, &self.files, self.log.is_empty());
                     self.mode = Mode::Commit(String::new());
                 }
             }
