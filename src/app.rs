@@ -63,6 +63,9 @@ pub struct App {
     pub log_text: String,
     /// offered in the commit box
     pub suggestion: String,
+    pub suggestion_body: String,
+    /// the suggestion was used or edited, so its details still apply
+    pub keep_body: bool,
     pub accounts: Vec<Account>,
     pub selected: usize,
     pub preview: String,
@@ -89,6 +92,8 @@ impl App {
             job: None,
             log_text: String::new(),
             suggestion: String::new(),
+            suggestion_body: String::new(),
+            keep_body: false,
             accounts: accounts::load(),
             selected: 0,
             preview: String::new(),
@@ -211,7 +216,11 @@ impl App {
         if !self.has_staged() {
             self.repo.apply(&["add", "-A"])?;
         }
-        self.repo.apply(&["commit", "-q", "-m", message])
+        let mut args = vec!["commit", "-q", "-m", message];
+        if self.keep_body && !self.suggestion_body.is_empty() {
+            args.extend(["-m", &self.suggestion_body]);
+        }
+        self.repo.apply(&args)
     }
 
     /// The account in use is the one whose host and email match this repo.
@@ -353,12 +362,14 @@ impl App {
                         && text.is_empty()
                     {
                         text.clone_from(&self.suggestion);
+                        self.keep_body = true;
                     }
                 }
                 KeyCode::Enter => {
                     let mut text = text.trim().to_string();
                     if text.is_empty() && matches!(self.mode, Mode::Commit(_)) {
                         text.clone_from(&self.suggestion);
+                        self.keep_body = true;
                     }
                     if !text.is_empty() {
                         self.submit(&text);
@@ -475,7 +486,9 @@ impl App {
                 } else if self.files.iter().any(File::conflicted) {
                     self.message = ("resolve the conflicts first".into(), true);
                 } else {
-                    self.suggestion = suggest::message(&self.repo, &self.files, self.log.is_empty());
+                    (self.suggestion, self.suggestion_body) =
+                        suggest::message(&self.repo, &self.files, self.log.is_empty());
+                    self.keep_body = false;
                     self.mode = Mode::Commit(String::new());
                 }
             }

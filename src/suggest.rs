@@ -1,4 +1,5 @@
-//! A commit message guessed from the files about to be committed.
+//! A commit message guessed from the files about to be committed, in the
+//! `type(scope): summary` style with the details in the body.
 
 use std::{cmp::Reverse, collections::HashMap};
 
@@ -111,35 +112,104 @@ fn definition(line: &str) -> Option<&str> {
     (!name.is_empty() && !name.contains(ident)).then_some(name)
 }
 
-/// "suggest: add noise, stem" from the functions a diff adds or removes.
-fn functions(path: &str, diff: &str) -> Option<String> {
+/// Functions a diff (added, removed).
+fn functions(diff: &str) -> (Vec<&str>, Vec<&str>) {
     let names = |sign: char| -> Vec<&str> {
         diff.lines().filter_map(|l| definition(l.strip_prefix(sign)?)).collect()
     };
     let (added, removed) = (names('+'), names('-'));
-    let only = |a: &[&str], b: &[&str]| -> Vec<String> {
-        a.iter().filter(|n| !b.contains(n)).map(|n| n.to_string()).collect()
-    };
-    let mut parts = Vec::new();
-    for (kind, list) in [("add", only(&added, &removed)), ("remove", only(&removed, &added))] {
-        if !list.is_empty() {
-            let more = if list.len() > 2 { format!(" +{}", list.len() - 2) } else { String::new() };
-            parts.push(format!("{kind} {}{more}", list[..list.len().min(2)].join(", ")));
-        }
-    }
-    (!parts.is_empty()).then(|| format!("{}: {}", stem(path), parts.join(", ")))
+    // a changed signature shows up on both sides
+    (only(&added, &removed), only(&removed, &added))
 }
 
-/// plain(), or function names when only one file really changed.
-fn describe(repo: &Repo, files: &[&File]) -> String {
-    let code: Vec<&&File> = files.iter().filter(|f| !noise(&f.path)).collect();
-    if let [one] = code[..]
-        && verb(one) == "update"
-        && let Some(message) = functions(&one.path, &repo.read(&["diff", "HEAD", "--", &one.path]))
-    {
-        return message;
+fn only<'a>(a: &[&'a str], b: &[&str]) -> Vec<&'a str> {
+    a.iter().filter(|n| !b.contains(n)).copied().collect()
+}
+
+struct Change<'a> {
+    file: &'a File,
+    added: Vec<String>,
+    removed: Vec<String>,
+}
+
+/// "add a, b" or "add a and 3 more"
+fn short(verb: &str, names: &[String]) -> String {
+    match names {
+        [a] => format!("{verb} {a}"),
+        [a, b] => format!("{verb} {a} and {b}"),
+        _ => format!("{verb} {} and {} more", names[0], names.len() - 1),
     }
-    plain(files)
+}
+
+/// "- suggest: add definition(), functions()"
+fn detail(c: &Change) -> String {
+    if verb(c.file) != "update" {
+        return format!("- {} {}", verb(c.file), c.file.path);
+    }
+    let mut parts = Vec::new();
+    for (verb, names) in [("add", &c.added), ("remove", &c.removed)] {
+        if !names.is_empty() {
+            let calls: Vec<String> = names.iter().take(4).map(|n| format!("{n}()")).collect();
+            let more = if names.len() > 4 { ", ..." } else { "" };
+            parts.push(format!("{verb} {}{more}", calls.join(", ")));
+        }
+    }
+    let what = if parts.is_empty() { "update".into() } else { parts.join(", ") };
+    format!("- {}: {what}", stem(&c.file.path))
+}
+
+/// Conventional commit type. A fix cannot be told apart from other edits.
+fn kind(changes: &[Change]) -> &'static str {
+    let all = |test: fn(&str) -> bool| changes.iter().all(|c| test(&c.file.path));
+    if all(|p| p.ends_with(".md")) {
+        "docs"
+    } else if all(|p| p.starts_with(".github/")) {
+        "ci"
+    } else if all(|p| p.starts_with("tests/")) {
+        "test"
+    } else if all(noise) {
+        "chore"
+    } else if changes.iter().any(|c| verb(c.file) == "add" || !c.added.is_empty()) {
+        "feat"
+    } else if changes.iter().any(|c| verb(c.file) != "update" || !c.removed.is_empty()) {
+        "refactor"
+    } else {
+        "chore"
+    }
+}
+
+/// (subject, body)
+fn compose(changes: &[Change], files: &[&File], version: Option<&str>) -> (String, String) {
+    if let Some(v) = version
+        && files.iter().all(|f| noise(&f.path))
+    {
+        return (format!("chore(release): {v}"), String::new());
+    }
+    let kind = kind(changes);
+    let mut body: Vec<String> = Vec::new();
+    let mut detailed = changes.len() > 1;
+    let subject = match changes {
+        [one] if verb(one.file) == "update" && !(one.added.is_empty() && one.removed.is_empty()) => {
+            detailed = true;
+            let what = if one.added.is_empty() {
+                short("remove", &one.removed)
+            } else {
+                short("add", &one.added)
+            };
+            format!("{kind}({}): {what}", stem(&one.file.path))
+        }
+        _ => format!("{kind}: {}", plain(files)),
+    };
+    if detailed {
+        body.extend(changes.iter().take(8).map(detail));
+        if changes.len() > 8 {
+            body.push(format!("- and {} more files", changes.len() - 8));
+        }
+    }
+    if let Some(v) = version {
+        body.push(format!("- bump version to {v}"));
+    }
+    (subject, body.join("\n"))
 }
 
 /// The new crate version, when this commit changes it.
@@ -166,26 +236,33 @@ fn by_size(repo: &Repo, files: &mut [&File]) {
     files.sort_by_key(|f| Reverse(sizes.get(f.path.as_str()).copied().unwrap_or(u64::MAX)));
 }
 
-/// Staged files are what gets committed, or all of them when none is staged.
-pub fn message(repo: &Repo, files: &[File], first_commit: bool) -> String {
+/// (subject, body). Staged files are what gets committed, or all of them
+/// when none is staged.
+pub fn message(repo: &Repo, files: &[File], first_commit: bool) -> (String, String) {
     if first_commit {
-        return "initial commit".into();
+        return ("initial commit".into(), String::new());
     }
     let staged: Vec<&File> = files.iter().filter(|f| !f.untracked() && f.index != ' ').collect();
     let mut chosen = if staged.is_empty() { files.iter().collect() } else { staged };
-    if let Some(message) = package(repo, &chosen) {
-        return message;
+    // void-packages has its own style
+    if let Some(subject) = package(repo, &chosen) {
+        return (subject, String::new());
     }
     by_size(repo, &mut chosen);
-    match bumped(repo, &chosen) {
-        Some(v) if chosen.iter().all(|f| noise(&f.path)) => format!("v{v}"),
-        Some(v) => {
-            // the version already leads, so drop the "file: " prefix
-            let what = describe(repo, &chosen);
-            format!("v{v}: {}", what.split_once(": ").map_or(what.as_str(), |(_, rest)| rest))
-        }
-        None => describe(repo, &chosen),
+    let mut code: Vec<&File> = chosen.iter().filter(|f| !noise(&f.path)).copied().collect();
+    if code.is_empty() {
+        code.clone_from(&chosen);
     }
+    let changes: Vec<Change> = code
+        .into_iter()
+        .map(|file| {
+            let diff = repo.read(&["diff", "HEAD", "--", &file.path]);
+            let (added, removed) = functions(&diff);
+            let own = |v: Vec<&str>| v.into_iter().map(String::from).collect();
+            Change { file, added: own(added), removed: own(removed) }
+        })
+        .collect();
+    compose(&changes, &chosen, bumped(repo, &chosen).as_deref())
 }
 
 #[cfg(test)]
@@ -207,9 +284,20 @@ mod tests {
         assert_eq!(plain(&[&a, &c, &b]), "add c, update a, b");
         assert_eq!(plain(&[&a, &b, &d, &file('M', "src/e.rs")]), "update a, b, d +1");
         let diff = "+++ b/x.rs\n+pub fn noise(p: &str) {\n-    fn old() {\n+    let x = 1;\n";
-        assert_eq!(functions("src/x.rs", diff).as_deref(), Some("x: add noise, remove old"));
-        assert_eq!(functions("x.sh", "+setup() {\n").as_deref(), Some("x: add setup"));
-        assert_eq!(functions("x.rs", "+    let y = f();\n"), None);
+        assert_eq!(functions(diff), (vec!["noise"], vec!["old"]));
+        assert_eq!(functions("+setup() {\n").0, ["setup"]);
+
+        let change = |file, added: &[&str]| Change {
+            file,
+            added: added.iter().map(|s| s.to_string()).collect(),
+            removed: Vec::new(),
+        };
+        let one = [change(&a, &["x", "y", "z"])];
+        let (subject, body) = compose(&one, &[&a, &lock], Some("1.0.1"));
+        assert_eq!(subject, "feat(a): add x and 2 more");
+        assert_eq!(body, "- a: add x(), y(), z()\n- bump version to 1.0.1");
+        assert_eq!(compose(&[change(&b, &[])], &[&b], None), ("chore: update b.rs".into(), String::new()));
+        assert_eq!(compose(&[change(&lock, &[])], &[&lock], Some("2.0.0")).0, "chore(release): 2.0.0");
         assert_eq!(field("version=1.2\nrevision=3\n", "revision"), Some("3"));
     }
 }

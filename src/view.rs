@@ -211,6 +211,11 @@ fn popup(app: &App, f: &mut Frame) {
             if text.is_empty() {
                 lines[0].spans.push(app.suggestion.clone().dim());
             }
+            if (text.is_empty() || app.keep_body) && !app.suggestion_body.is_empty() {
+                lines.push(Line::default());
+                lines.extend(app.suggestion_body.lines().map(|l| Line::from(l.to_string().dim())));
+                lines.push(Line::default());
+            }
             lines.push(Line::from("enter commit · tab edit suggestion · esc cancel".dim()));
             (title, lines)
         }
