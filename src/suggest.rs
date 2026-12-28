@@ -96,6 +96,52 @@ pub fn plain(files: &[&File]) -> String {
     parts.join(", ")
 }
 
+/// Name of the function a line defines: Rust, Python, Go, JS or shell.
+fn definition(line: &str) -> Option<&str> {
+    let mut rest = line.trim_start();
+    for prefix in ["export ", "pub(crate) ", "pub ", "const ", "async ", "unsafe "] {
+        rest = rest.strip_prefix(prefix).unwrap_or(rest);
+    }
+    let ident = |c: char| !c.is_alphanumeric() && c != '_';
+    let keyword = ["fn ", "def ", "function ", "func "].iter().find_map(|k| rest.strip_prefix(k));
+    let name = match keyword {
+        Some(after) => after.split(ident).next()?,
+        None => rest.split_once("() {")?.0,
+    };
+    (!name.is_empty() && !name.contains(ident)).then_some(name)
+}
+
+/// "suggest: add noise, stem" from the functions a diff adds or removes.
+fn functions(path: &str, diff: &str) -> Option<String> {
+    let names = |sign: char| -> Vec<&str> {
+        diff.lines().filter_map(|l| definition(l.strip_prefix(sign)?)).collect()
+    };
+    let (added, removed) = (names('+'), names('-'));
+    let only = |a: &[&str], b: &[&str]| -> Vec<String> {
+        a.iter().filter(|n| !b.contains(n)).map(|n| n.to_string()).collect()
+    };
+    let mut parts = Vec::new();
+    for (kind, list) in [("add", only(&added, &removed)), ("remove", only(&removed, &added))] {
+        if !list.is_empty() {
+            let more = if list.len() > 2 { format!(" +{}", list.len() - 2) } else { String::new() };
+            parts.push(format!("{kind} {}{more}", list[..list.len().min(2)].join(", ")));
+        }
+    }
+    (!parts.is_empty()).then(|| format!("{}: {}", stem(path), parts.join(", ")))
+}
+
+/// plain(), or function names when only one file really changed.
+fn describe(repo: &Repo, files: &[&File]) -> String {
+    let code: Vec<&&File> = files.iter().filter(|f| !noise(&f.path)).collect();
+    if let [one] = code[..]
+        && verb(one) == "update"
+        && let Some(message) = functions(&one.path, &repo.read(&["diff", "HEAD", "--", &one.path]))
+    {
+        return message;
+    }
+    plain(files)
+}
+
 /// The new crate version, when this commit changes it.
 fn bumped(repo: &Repo, files: &[&File]) -> Option<String> {
     files.iter().find(|f| f.path == "Cargo.toml")?;
@@ -132,9 +178,13 @@ pub fn message(repo: &Repo, files: &[File], first_commit: bool) -> String {
     }
     by_size(repo, &mut chosen);
     match bumped(repo, &chosen) {
-        Some(v) if chosen.iter().all(|f| noise(&f.path)) => format!("bump version to {v}"),
-        Some(v) => format!("{} ({v})", plain(&chosen)),
-        None => plain(&chosen),
+        Some(v) if chosen.iter().all(|f| noise(&f.path)) => format!("v{v}"),
+        Some(v) => {
+            // the version already leads, so drop the "file: " prefix
+            let what = describe(repo, &chosen);
+            format!("v{v}: {}", what.split_once(": ").map_or(what.as_str(), |(_, rest)| rest))
+        }
+        None => describe(repo, &chosen),
     }
 }
 
@@ -156,6 +206,10 @@ mod tests {
         assert_eq!(plain(&[&c]), "add c.rs");
         assert_eq!(plain(&[&a, &c, &b]), "add c, update a, b");
         assert_eq!(plain(&[&a, &b, &d, &file('M', "src/e.rs")]), "update a, b, d +1");
+        let diff = "+++ b/x.rs\n+pub fn noise(p: &str) {\n-    fn old() {\n+    let x = 1;\n";
+        assert_eq!(functions("src/x.rs", diff).as_deref(), Some("x: add noise, remove old"));
+        assert_eq!(functions("x.sh", "+setup() {\n").as_deref(), Some("x: add setup"));
+        assert_eq!(functions("x.rs", "+    let y = f();\n"), None);
         assert_eq!(field("version=1.2\nrevision=3\n", "revision"), Some("3"));
     }
 }
