@@ -22,3 +22,16 @@ The commit box suggests a `type(scope): summary` message with details in the bod
 Accounts: `~/.config/gx/accounts` (created on first run), one per line: `name ssh-host email`. Use `-` as email for your global git identity.
 
 Run `gx` in a plain folder to create a repository, pick an account and set the remote.
+
+## Keys shared by vx, gx, tx and sxu
+
+| key | does |
+| --- | --- |
+| `j` `k` / arrows | move |
+| `tab`, `1` `2` `3` | change view |
+| `/` | search |
+| `enter` | main action |
+| `r` | refresh |
+| `?` | all keys |
+| `esc` | back / clear |
+| `q` | quit |

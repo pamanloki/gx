@@ -30,7 +30,7 @@ fn account_color(app: &App) -> Color {
     at.map_or(Color::Gray, |i| COLORS[i % COLORS.len()])
 }
 
-fn header(app: &App, f: &mut Frame, area: Rect) {
+fn header(app: &App) -> Vec<Span<'static>> {
     let repo = app.repo.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let branch = match app.unfinished {
         Some(what) => format!("{what} in progress"),
@@ -45,8 +45,10 @@ fn header(app: &App, f: &mut Frame, area: Rect) {
         (Some(0), down) => format!("{down} to pull"),
         (Some(up), down) => format!("{up} to push, {down} to pull"),
     };
+    let name = app.account().map_or_else(|| app.who.clone(), |a| a.name.clone());
     let mut left = vec![
-        " gx ".bold().black().on_blue(),
+        " ".into(),
+        format!(" {name} ").bold().black().bg(account_color(app)),
         format!("  {repo}").bold(),
         format!("  {branch}").magenta(),
         format!("  {sync}").yellow(),
@@ -62,11 +64,30 @@ fn header(app: &App, f: &mut Frame, area: Rect) {
         };
         left.push(format!("  {}", app.ci).fg(color));
     }
-    let name = app.account().map_or_else(|| app.who.clone(), |a| a.name.clone());
-    let badge = format!(" {name} ").bold().black().bg(account_color(app));
-    let [rest, end] = Layout::horizontal([Constraint::Min(0), Constraint::Length(badge.width() as u16)]).areas(area);
-    f.render_widget(Paragraph::new(Line::from(left)), rest);
-    f.render_widget(Paragraph::new(Line::from(badge)), end);
+    left
+}
+
+/// Tabs as solid blocks on a strip, the tool's name in a block on the right.
+fn top_bar(f: &mut Frame, area: Rect, views: &[(String, bool)]) {
+    let row = Rect { height: area.height.min(1), ..area };
+    let strip = Style::new().bg(Color::DarkGray).fg(Color::White);
+    let block = Style::new().bg(Color::Blue).fg(Color::Black);
+    let mut spans = Vec::new();
+    for (n, (label, on)) in views.iter().enumerate() {
+        let style = if *on { block } else { strip };
+        let (name, count) = label.split_once(" (").map_or((label.as_str(), None), |(a, b)| (a, Some(b)));
+        let title = Span::styled(format!(" {} {name}", n + 1), style);
+        spans.push(if *on { title.bold() } else { title });
+        if let Some(count) = count {
+            let count = Span::styled(format!(" ({count}"), style);
+            spans.push(if *on { count } else { count.fg(Color::Gray).dim() });
+        }
+        spans.push(Span::styled(" ", style));
+        spans.push(Span::styled(" ", strip));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)).style(strip), row);
+    let name = " gx ".bold().fg(Color::Black).bg(Color::Blue);
+    f.render_widget(Paragraph::new(name).right_aligned(), row);
 }
 
 /// What to do now: the keys and their effect.
@@ -176,9 +197,8 @@ fn diff_line(raw: &str) -> Line<'static> {
 }
 
 pub fn draw(app: &mut App, f: &mut Frame) {
-    let [head, tabs, body, status, next, keys] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
+    let [head, body, status, next, keys] = Layout::vertical([
+        Constraint::Length(2),
         Constraint::Min(3),
         Constraint::Length(1),
         Constraint::Length(1),
@@ -186,15 +206,8 @@ pub fn draw(app: &mut App, f: &mut Frame) {
     ])
     .areas(f.area());
 
-    header(app, f, head);
-
-    let mut spans = vec![Span::raw(" ")];
-    for (n, (tab, label)) in TABS.iter().enumerate() {
-        let text = format!(" {} {label} ", n + 1);
-        spans.push(if *tab == app.tab { text.bold().black().on_blue() } else { text.dim() });
-        spans.push(" ".into());
-    }
-    f.render_widget(Paragraph::new(Line::from(spans)), tabs);
+    let views: Vec<(String, bool)> = TABS.iter().map(|(tab, label)| (label.to_string(), *tab == app.tab)).collect();
+    top_bar(f, head, &views);
 
     let [left, right] = if body.width >= 90 {
         Layout::horizontal([Constraint::Percentage(38), Constraint::Percentage(62)]).areas(body)
@@ -248,16 +261,23 @@ pub fn draw(app: &mut App, f: &mut Frame) {
     f.render_widget(Paragraph::new(lines).block(block), right);
 
     let (text, error) = &app.message;
-    let text = format!(" {}", clean(text));
-    f.render_widget(Paragraph::new(if *error { text.red() } else { text.green() }), status);
+    let line = if let Mode::Find(query) = &app.mode {
+        Line::from(vec![format!(" / {query}").yellow(), "▏".blue(), "   ↑↓ next · enter done".dim()])
+    } else {
+        let mut spans = header(app);
+        let text = format!("   {}", clean(text));
+        spans.push(if *error { text.red() } else { text.green() });
+        Line::from(spans)
+    };
+    f.render_widget(Paragraph::new(line), status);
 
     let (what, actions) = next_step(app);
     f.render_widget(Paragraph::new(keys_line(format!("{what}  →  ").bold(), &actions)), next);
 
     let hints: &[(&str, &str)] = match app.tab {
-        Tab::Files => &[("space", "stage"), ("d", "discard"), ("i", "ignore"), ("?", "all keys")],
-        Tab::Log => &[("C", "amend"), ("u", "undo"), ("T", "release tag"), ("o", "releases"), ("?", "all keys")],
-        Tab::Branches => &[("enter", "switch"), ("n", "new"), ("m", "merge"), ("d", "delete"), ("?", "all keys")],
+        Tab::Files => &[("space", "stage"), ("d", "discard"), ("i", "ignore"), ("/", "search"), ("?", "help")],
+        Tab::Log => &[("C", "amend"), ("u", "undo"), ("T", "release tag"), ("o", "releases"), ("/", "search"), ("?", "help")],
+        Tab::Branches => &[("enter", "switch"), ("n", "new"), ("m", "merge"), ("d", "delete"), ("/", "search"), ("?", "help")],
     };
     f.render_widget(Paragraph::new(keys_line("".into(), hints)), keys);
 
@@ -304,7 +324,8 @@ fn progress(app: &App, f: &mut Frame) {
 
 fn popup(app: &App, f: &mut Frame) {
     let (title, lines): (&str, Vec<Line>) = match &app.mode {
-        Mode::Normal => return,
+        // shown on the status line instead, so the list stays visible
+        Mode::Normal | Mode::Find(_) => return,
         Mode::Commit(text) => {
             let staged = app.files.iter().any(|x| !x.untracked() && x.index != ' ');
             let title = match (staged, app.then_push) {
@@ -414,6 +435,7 @@ fn popup(app: &App, f: &mut Frame) {
             "n m d      new, merge, delete branch",
             "A          account            L    last git log",
             "j k g G    move               J K  scroll preview",
+            "/          search",
             "tab 1 2 3  change view        q    quit",
         ]
         .map(Line::from)

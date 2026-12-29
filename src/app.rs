@@ -39,6 +39,8 @@ pub enum Mode {
     Confirm(Ask),
     Accounts(usize),
     Help,
+    /// jumping to what is typed
+    Find(String),
     /// what a failed push or pull said
     Output(String),
 }
@@ -301,6 +303,26 @@ impl App {
             self.scroll = 0;
         }
         self.preview_key = key;
+    }
+
+    /// Select the first entry containing `query`, looking on from `from`.
+    fn find(&mut self, query: &str, from: usize, back: bool) {
+        let len = self.len();
+        let query = query.to_lowercase();
+        let found = (0..len)
+            .map(|step| if back { (from % len + len - step) % len } else { (from + step) % len })
+            .find(|&i| {
+                let text = match self.tab {
+                    Tab::Files => self.files[i].path.clone(),
+                    Tab::Log => self.log[i].join(" "),
+                    Tab::Branches => self.branches[i].clone(),
+                };
+                text.to_lowercase().contains(&query)
+            });
+        if let Some(i) = found {
+            self.selected = i;
+            self.update_preview();
+        }
     }
 
     fn done(&mut self, result: Result<(), String>, ok: &str) {
@@ -760,6 +782,25 @@ impl App {
                 _ => self.mode = Mode::Normal,
             },
             Mode::Help | Mode::Output(_) => self.mode = Mode::Normal,
+            Mode::Find(text) => {
+                let mut query = text.clone();
+                let mut from = self.selected;
+                match key.code {
+                    KeyCode::Enter | KeyCode::Esc => {
+                        self.mode = Mode::Normal;
+                        return Ok(true);
+                    }
+                    KeyCode::Down => from += 1,
+                    KeyCode::Up => from = from.checked_sub(1).unwrap_or(self.len().saturating_sub(1)),
+                    KeyCode::Backspace => {
+                        query.pop();
+                    }
+                    KeyCode::Char(c) if !ctrl => query.push(c),
+                    _ => {}
+                }
+                self.find(&query, from, key.code == KeyCode::Up);
+                self.mode = Mode::Find(query);
+            }
             Mode::Normal => return self.normal(key.code, term),
         }
         Ok(true)
@@ -803,6 +844,7 @@ impl App {
             KeyCode::Char('2') => self.show(Tab::Log),
             KeyCode::Char('3') => self.show(Tab::Branches),
             KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('/') => self.mode = Mode::Find(String::new()),
             KeyCode::Char('L') => {
                 if self.log_text.is_empty() {
                     self.message = ("no push, pull or fetch yet".into(), false);
