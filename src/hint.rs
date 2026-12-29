@@ -5,12 +5,12 @@ const HINTS: [(&str, &str); 9] = [
     ("autostash resulted in conflicts", "Your uncommitted edits clash with the new commits. Fix the files (e). A copy stays in the stash."),
     ("untracked working tree files would be overwritten", "New files are in the way: s to stash, P to pull, then S."),
     ("would be overwritten", "Local changes are in the way: s to stash, P to pull, then S."),
-    ("CONFLICT", "Fix the files (e), stage them (space), then run: git rebase --continue (or --abort)."),
+    ("CONFLICT", "Fix the files (e), mark them fixed (space), then enter continues. X aborts."),
     ("[rejected]", "The remote has new commits: P to pull, then p to push."),
     ("no tracking information", "This branch was never pushed: press p first."),
-    ("Repository not found", "Create it first at github.com/new (logged in as that account), then press p."),
+    ("Repository not found", "No such repository for this account. Check the name and the account (A)."),
     ("Permission denied", "SSH key refused: check the account with A."),
-    ("already a rebase", "A rebase is unfinished: git rebase --continue (or --abort)."),
+    ("already a rebase", "A rebase is unfinished: enter continues, X aborts."),
 ];
 
 pub fn for_output(text: &str) -> Option<&'static str> {

@@ -4,9 +4,12 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Clear, HighlightSpacing, List, ListItem, ListState, Padding, Paragraph, Wrap,
+};
 
 use crate::app::{App, Ask, Mode, TABS, Tab};
+use crate::git::File;
 
 fn panel(title: String) -> Block<'static> {
     Block::bordered()
@@ -15,6 +18,140 @@ fn panel(title: String) -> Block<'static> {
         .padding(Padding::horizontal(1))
         .title(format!(" {title} ").bold().fg(Color::Reset))
 }
+
+fn plural(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+/// Each account keeps its own color.
+fn account_color(app: &App) -> Color {
+    const COLORS: [Color; 4] = [Color::Green, Color::Magenta, Color::Cyan, Color::Yellow];
+    let at = app.account().and_then(|a| app.accounts.iter().position(|b| b == a));
+    at.map_or(Color::Gray, |i| COLORS[i % COLORS.len()])
+}
+
+fn header(app: &App, f: &mut Frame, area: Rect) {
+    let repo = app.repo.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let branch = match app.unfinished {
+        Some(what) => format!("{what} in progress"),
+        None if app.branch.is_empty() => "detached".into(),
+        None => app.branch.clone(),
+    };
+    let sync = match (app.ahead, app.behind) {
+        _ if app.unfinished.is_some() => String::new(),
+        (None, _) => "not pushed".to_string(),
+        (Some(0), 0) => "in sync".into(),
+        (Some(up), 0) => format!("{up} to push"),
+        (Some(0), down) => format!("{down} to pull"),
+        (Some(up), down) => format!("{up} to push, {down} to pull"),
+    };
+    let mut left = vec![
+        " gx ".bold().black().on_blue(),
+        format!("  {repo}").bold(),
+        format!("  {branch}").magenta(),
+        format!("  {sync}").yellow(),
+    ];
+    if app.stashes > 0 {
+        left.push(format!("  stash {}", app.stashes).cyan());
+    }
+    if !app.ci.is_empty() {
+        let color = match app.ci.chars().next() {
+            Some('✓') => Color::Green,
+            Some('✗') => Color::Red,
+            _ => Color::Yellow,
+        };
+        left.push(format!("  {}", app.ci).fg(color));
+    }
+    let name = app.account().map_or_else(|| app.who.clone(), |a| a.name.clone());
+    let badge = format!(" {name} ").bold().black().bg(account_color(app));
+    let [rest, end] = Layout::horizontal([Constraint::Min(0), Constraint::Length(badge.width() as u16)]).areas(area);
+    f.render_widget(Paragraph::new(Line::from(left)), rest);
+    f.render_widget(Paragraph::new(Line::from(badge)), end);
+}
+
+/// What to do now: the keys and their effect.
+fn next_step(app: &App) -> (String, Vec<(&'static str, &'static str)>) {
+    let conflicts = app.files.iter().filter(|x| x.conflicted()).count();
+    if let Some(what) = app.unfinished {
+        return if conflicts > 0 {
+            (plural(conflicts, "conflict"), vec![("e", "fix"), ("space", "mark fixed"), ("X", "abort")])
+        } else {
+            (format!("{what} ready"), vec![("enter", "continue"), ("X", "abort")])
+        };
+    }
+    if conflicts > 0 {
+        (plural(conflicts, "conflict"), vec![("e", "fix"), ("space", "mark fixed")])
+    } else if !app.files.is_empty() {
+        (format!("{} changed", plural(app.files.len(), "file")), vec![("Q", "commit + push"), ("c", "commit only")])
+    } else if app.log.is_empty() {
+        ("empty repository".into(), vec![("e", "add some files")])
+    } else if app.remote.is_empty() {
+        ("no remote yet".into(), vec![("p", "set one up")])
+    } else if app.behind > 0 {
+        (format!("{} on the remote", plural(app.behind, "new commit")), vec![("P", "pull")])
+    } else if app.ahead != Some(0) {
+        let what = app.ahead.map_or_else(|| "branch not pushed".into(), |n| format!("{} not pushed", plural(n, "commit")));
+        (what, vec![("p", "push")])
+    } else {
+        match &app.last_tag {
+            Some((tag, since)) if *since > 0 => (format!("{} since {tag}", plural(*since, "commit")), vec![("t", "release")]),
+            _ => ("all done".into(), vec![("o", "open on GitHub")]),
+        }
+    }
+}
+
+fn keys_line(lead: Span<'static>, keys: &[(&str, &str)]) -> Line<'static> {
+    let mut spans = vec![Span::raw(" "), lead];
+    for (k, label) in keys {
+        spans.push(k.to_string().bold().blue());
+        spans.push(format!(" {label}   ").dim());
+    }
+    Line::from(spans)
+}
+
+fn file_row(file: &File) -> ListItem<'static> {
+    let (mark, style) = if file.conflicted() {
+        ("!", Style::new().red())
+    } else if file.staged() {
+        ("●", Style::new().green())
+    } else if !file.untracked() && file.index != ' ' {
+        ("◐", Style::new().yellow())
+    } else {
+        ("○", Style::new().dim())
+    };
+    let (kind, color) = match (file.index, file.work) {
+        _ if file.conflicted() => ("conflict", Color::Red),
+        ('?', _) | ('A', _) => ("new", Color::Green),
+        ('D', _) | (_, 'D') => ("deleted", Color::Red),
+        ('R', _) => ("renamed", Color::Cyan),
+        _ => ("edited", Color::Yellow),
+    };
+    let path = clean(&file.path);
+    let split = path.rfind('/').map_or(0, |i| i + 1);
+    let (folder, name) = path.split_at(split);
+    ListItem::new(Line::from(vec![
+        Span::styled(format!("{mark} "), style),
+        format!("{kind:<9}").fg(color),
+        folder.to_string().dim(),
+        name.to_string().into(),
+    ]))
+}
+
+fn log_row(app: &App, [hash, author, when, subject, refs]: &[String; 5]) -> ListItem<'static> {
+    let mut spans = vec![
+        if app.unpushed.contains(hash) { "↑ ".yellow().bold() } else { "  ".into() },
+        format!("{hash} ").dim(),
+    ];
+    for tag in refs.split(", ").filter_map(|r| r.strip_prefix("tag: ")) {
+        spans.push(format!(" {} ", clean(tag)).black().on_yellow());
+        spans.push(" ".into());
+    }
+    spans.push(clean(subject).into());
+    spans.push(format!("  {} · {when}", clean(author)).dim());
+    ListItem::new(Line::from(spans))
+}
+
+
 
 /// Printable version of a line from git or a file.
 fn clean(s: &str) -> String {
@@ -39,33 +176,22 @@ fn diff_line(raw: &str) -> Line<'static> {
 }
 
 pub fn draw(app: &mut App, f: &mut Frame) {
-    let [head, tabs, body, status, keys] = Layout::vertical([
+    let [head, tabs, body, status, next, keys] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(3),
         Constraint::Length(1),
         Constraint::Length(1),
+        Constraint::Length(1),
     ])
     .areas(f.area());
 
-    let repo = app.repo.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let branch = if app.branch.is_empty() { "detached" } else { &app.branch };
-    f.render_widget(
-        Paragraph::new(Line::from(vec![
-            " gx ".bold().black().on_blue(),
-            format!("  {repo}").bold(),
-            format!("  {branch}").magenta(),
-            format!("  {}", app.sync).yellow(),
-            format!("   {}", app.who).green(),
-            if app.stashes > 0 { format!("   stash {}", app.stashes).cyan() } else { "".into() },
-        ])),
-        head,
-    );
+    header(app, f, head);
 
     let mut spans = vec![Span::raw(" ")];
     for (n, (tab, label)) in TABS.iter().enumerate() {
         let text = format!(" {} {label} ", n + 1);
-        spans.push(if *tab == app.tab { text.bold().reversed() } else { text.dim() });
+        spans.push(if *tab == app.tab { text.bold().black().on_blue() } else { text.dim() });
         spans.push(" ".into());
     }
     f.render_widget(Paragraph::new(Line::from(spans)), tabs);
@@ -77,44 +203,8 @@ pub fn draw(app: &mut App, f: &mut Frame) {
     };
 
     let items: Vec<ListItem> = match app.tab {
-        Tab::Files => app
-            .files
-            .iter()
-            .map(|file| {
-                let (mark, style) = if file.conflicted() {
-                    ("!", Style::new().red())
-                } else if file.staged() {
-                    ("●", Style::new().green())
-                } else if !file.untracked() && file.index != ' ' {
-                    ("◐", Style::new().yellow())
-                } else {
-                    ("○", Style::new().dim())
-                };
-                let kind = match (file.index, file.work) {
-                    ('?', _) => "new",
-                    ('A', _) => "added",
-                    ('D', _) | (_, 'D') => "deleted",
-                    ('R', _) => "renamed",
-                    _ => "edited",
-                };
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!("{mark} "), style),
-                    format!("{kind:<8}").dim(),
-                    clean(&file.path).into(),
-                ]))
-            })
-            .collect(),
-        Tab::Log => app
-            .log
-            .iter()
-            .map(|[hash, author, when, subject]| {
-                ListItem::new(Line::from(vec![
-                    format!("{hash} ").yellow(),
-                    clean(subject).into(),
-                    format!("  {} · {when}", clean(author)).dim(),
-                ]))
-            })
-            .collect(),
+        Tab::Files => app.files.iter().map(file_row).collect(),
+        Tab::Log => app.log.iter().map(|c| log_row(app, c)).collect(),
         Tab::Branches => app
             .branches
             .iter()
@@ -128,7 +218,9 @@ pub fn draw(app: &mut App, f: &mut Frame) {
     let empty = items.is_empty();
     let list = List::new(items)
         .block(panel(format!("{title} {}", app.len())))
-        .highlight_style(Style::new().bg(Color::DarkGray).fg(Color::White).bold());
+        .highlight_symbol(Line::from("▌".blue()))
+        .highlight_spacing(HighlightSpacing::Always)
+        .highlight_style(Style::new().bg(Color::DarkGray).bold());
     let mut state = ListState::default();
     state.select((!empty).then_some(app.selected));
     f.render_stateful_widget(list, left, &mut state);
@@ -142,23 +234,32 @@ pub fn draw(app: &mut App, f: &mut Frame) {
     } else {
         app.preview.lines().skip(app.scroll as usize).take(rows).map(diff_line).collect()
     };
-    f.render_widget(Paragraph::new(lines).block(panel("preview".into())), right);
+    let subject = match app.tab {
+        Tab::Files => app.files.get(app.selected).map(|x| clean(&x.path)),
+        Tab::Log => app.log.get(app.selected).map(|c| c[0].clone()),
+        Tab::Branches => app.branches.get(app.selected).map(|b| clean(b)),
+    };
+    let mut block = panel(subject.unwrap_or_else(|| "preview".into()));
+    if app.tab == Tab::Files && !empty {
+        let count = |mark: char, other: &str| app.preview.lines().filter(|l| l.starts_with(mark) && !l.starts_with(other)).count();
+        let stats = Line::from(vec![format!(" +{}", count('+', "+++")).green(), format!(" -{} ", count('-', "---")).red()]);
+        block = block.title(stats.right_aligned());
+    }
+    f.render_widget(Paragraph::new(lines).block(block), right);
 
     let (text, error) = &app.message;
     let text = format!(" {}", clean(text));
     f.render_widget(Paragraph::new(if *error { text.red() } else { text.green() }), status);
 
+    let (what, actions) = next_step(app);
+    f.render_widget(Paragraph::new(keys_line(format!("{what}  →  ").bold(), &actions)), next);
+
     let hints: &[(&str, &str)] = match app.tab {
-        Tab::Files => &[("space", "stage"), ("a", "all"), ("c", "commit"), ("p", "push"), ("t", "release"), ("e", "edit"), ("s", "stash"), ("P", "pull"), ("A", "account"), ("?", "help")],
-        Tab::Log => &[("J/K", "scroll"), ("C", "amend"), ("u", "undo"), ("p", "push"), ("P", "pull"), ("A", "account"), ("?", "help")],
-        Tab::Branches => &[("enter", "switch"), ("n", "new"), ("m", "merge"), ("d", "delete"), ("A", "account"), ("?", "help")],
+        Tab::Files => &[("space", "stage"), ("d", "discard"), ("i", "ignore"), ("?", "all keys")],
+        Tab::Log => &[("C", "amend"), ("u", "undo"), ("T", "release tag"), ("o", "releases"), ("?", "all keys")],
+        Tab::Branches => &[("enter", "switch"), ("n", "new"), ("m", "merge"), ("d", "delete"), ("?", "all keys")],
     };
-    let mut spans = vec![Span::raw(" ")];
-    for (k, label) in hints {
-        spans.push(k.bold().blue());
-        spans.push(format!(" {label}   ").dim());
-    }
-    f.render_widget(Paragraph::new(Line::from(spans)), keys);
+    f.render_widget(Paragraph::new(keys_line("".into(), hints)), keys);
 
     popup(app, f);
     if app.mode == Mode::Normal {
@@ -206,7 +307,12 @@ fn popup(app: &App, f: &mut Frame) {
         Mode::Normal => return,
         Mode::Commit(text) => {
             let staged = app.files.iter().any(|x| !x.untracked() && x.index != ' ');
-            let title = if staged { "commit staged files" } else { "commit all files" };
+            let title = match (staged, app.then_push) {
+                (true, false) => "commit staged files",
+                (false, false) => "commit all files",
+                (true, true) => "commit staged files + push",
+                (false, true) => "commit all files + push",
+            };
             let mut lines = input(text, f.area().width);
             if text.is_empty() {
                 lines[0].spans.push(app.suggestion.clone().dim());
@@ -216,7 +322,9 @@ fn popup(app: &App, f: &mut Frame) {
                 lines.extend(app.suggestion_body.lines().map(|l| Line::from(l.to_string().dim())));
                 lines.push(Line::default());
             }
-            lines.push(Line::from("enter commit · tab edit suggestion · esc cancel".dim()));
+            lines.push(Line::from(
+                if app.then_push { "enter commit + push · tab edit · esc cancel" } else { "enter commit · tab edit · esc cancel" }.dim(),
+            ));
             (title, lines)
         }
         Mode::Remote(text) => ("repository name", input(text, f.area().width)),
@@ -224,25 +332,50 @@ fn popup(app: &App, f: &mut Frame) {
         Mode::Amend(text) => ("amend last commit", input(text, f.area().width)),
         Mode::NewBranch(text) => ("new branch", input(text, f.area().width)),
         Mode::Confirm(ask) => {
-            let (title, what, warn) = match ask {
+            let yes = "y = yes, any other key = cancel";
+            let (title, what, warn, keys) = match ask {
                 Ask::Discard => (
                     "discard changes",
                     app.files.get(app.selected).map(|x| clean(&x.path)).unwrap_or_default(),
                     "This cannot be undone. A new file gets deleted.",
+                    yes,
                 ),
                 Ask::Undo => (
                     "undo last commit",
                     app.log.first().map(|c| clean(&c[3])).unwrap_or_default(),
                     "Changes stay staged. If it was pushed, the next push is rejected.",
+                    yes,
                 ),
-                Ask::Merge(b) => ("merge into current branch", b.clone(), "Conflicts are resolved in your editor."),
-                Ask::Delete(b) => ("delete branch", b.clone(), "Only works if it is fully merged."),
+                Ask::Merge(b) => ("merge into current branch", b.clone(), "Conflicts are resolved in your editor.", yes),
+                Ask::Delete(b) => ("delete branch", b.clone(), "Only works if it is fully merged.", yes),
+                Ask::Abort => ("abort", app.unfinished.unwrap_or("").into(), "Your conflict fixes are thrown away.", yes),
+                Ask::Risky { files, .. } => (
+                    "commit these files?",
+                    files.iter().take(8).map(|x| clean(x)).collect::<Vec<_>>().join("\n"),
+                    "Once pushed, a secret stays in the history.",
+                    "y = commit anyway, any other key = cancel",
+                ),
+                Ask::Create(slug) => (
+                    "repository not found",
+                    slug.clone(),
+                    "Create it on GitHub and push?",
+                    "y = private, p = public, any other key = cancel",
+                ),
+                Ask::Release { tag, rebuild } => (
+                    "release",
+                    tag.clone(),
+                    if *rebuild {
+                        "The tag moves to the current commit and the workflow runs again."
+                    } else {
+                        "Publish a release from this tag."
+                    },
+                    yes,
+                ),
             };
-            (title, vec![
-                Line::from(what.bold()),
-                Line::from(warn.red()),
-                Line::from("y = yes, any other key = cancel".dim()),
-            ])
+            let mut lines: Vec<Line> = what.lines().map(|l| Line::from(l.to_string().bold())).collect();
+            lines.push(Line::from(warn.red()));
+            lines.push(Line::from(keys.dim()));
+            (title, lines)
         }
         Mode::Accounts(at) => {
             let mut lines: Vec<Line> = app
@@ -268,19 +401,20 @@ fn popup(app: &App, f: &mut Frame) {
             ("git said", lines)
         }
         Mode::Help => ("keys", [
-            "j k        move          J K    scroll preview",
-            "tab 1 2 3  change view   g G    top / bottom",
-            "space      stage file    a      stage all",
-            "e          edit file     d      discard file",
-            "c          commit        C      amend",
-            "u          undo commit   f      fetch",
-            "p          push          P      pull",
-            "s          stash         S      stash pop",
-            "enter      switch        n      new branch",
-            "m          merge         d      delete branch",
-            "A          account       r      refresh",
-            "L          last git log  t      release (tag)",
-            "q          quit",
+            "Q          commit + push      c    commit",
+            "p          push               P    pull",
+            "t          new release        T    release last tag",
+            "space      stage file         a    stage all",
+            "e          edit file          d    discard file",
+            "i          ignore file        o    open on GitHub",
+            "C          amend              u    undo commit",
+            "s          stash              S    stash pop",
+            "f          fetch              r    refresh",
+            "enter      switch / continue  X    abort rebase or merge",
+            "n m d      new, merge, delete branch",
+            "A          account            L    last git log",
+            "j k g G    move               J K  scroll preview",
+            "tab 1 2 3  change view        q    quit",
         ]
         .map(Line::from)
         .to_vec()),

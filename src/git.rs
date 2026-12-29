@@ -107,6 +107,32 @@ impl Repo {
         Err(msg.lines().find(|l| !l.trim().is_empty()).unwrap_or("git failed").to_string())
     }
 
+    /// Like `apply`, for commands that would otherwise open an editor.
+    pub fn apply_quiet(&self, args: &[&str]) -> Result<(), String> {
+        let out = self.quiet_command(args).output().map_err(|e| e.to_string())?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let msg = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let line = msg.lines().find(|l| l.starts_with("CONFLICT") || l.starts_with("error") || l.starts_with("fatal"));
+        Err(line.or_else(|| msg.lines().find(|l| !l.trim().is_empty())).unwrap_or("git failed").to_string())
+    }
+
+    /// An unfinished "rebase" or "merge".
+    pub fn unfinished(&self) -> Option<&'static str> {
+        let exists = |name: &str| {
+            let path = self.line(&["rev-parse", "--git-path", name]);
+            !path.is_empty() && self.root.join(path).exists()
+        };
+        if exists("rebase-merge") || exists("rebase-apply") {
+            Some("rebase")
+        } else if exists("MERGE_HEAD") {
+            Some("merge")
+        } else {
+            None
+        }
+    }
+
     fn with_paths(&self, args: &[&str], paths: &[&str]) -> Result<(), String> {
         let mut all = args.to_vec();
         all.push("--");
